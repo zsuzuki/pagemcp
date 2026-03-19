@@ -13,6 +13,7 @@ Repository description:
 - `fetch_page` ツールで Web ページを取得
 - タイトル、description、canonical URL、見出し、主要リンクを抽出
 - 本文を Markdown とプレーンテキストの両方で返却
+- 大きいページでも Readability ベースで本文を優先抽出
 - `fetch_page_metadata` で軽量にメタ情報だけ確認できる
 - `stdio` で動くので LM Studio のローカル MCP と相性がよい
 
@@ -71,7 +72,7 @@ LM Studio の `mcp.json` に次のような設定を追加します。
 ```json
 {
   "url": "https://example.com",
-  "maxChars": 12000,
+  "maxChars": 20000,
   "timeoutMs": 15000,
   "maxLinks": 20
 }
@@ -94,6 +95,8 @@ LM Studio の `mcp.json` に次のような設定を追加します。
   "markdown": "# Example Domain\n\nThis domain is for use in illustrative examples in documents.",
   "plainText": "Example Domain\n\nThis domain is for use in illustrative examples in documents.",
   "textLength": 74,
+  "totalTextLength": 74,
+  "truncated": false,
   "links": [
     {
       "text": "More information...",
@@ -137,9 +140,11 @@ LM Studio の `mcp.json` に次のような設定を追加します。
 - JavaScript 実行後のレンダリングは行いません
 - ログイン必須ページや bot 対策の強いサイトでは取得できない場合があります
 - 軽量さ優先のため、要約やブラウザ操作は MCP サーバー側では行いません
+- `fetch_page` は Readability による本文抽出を優先し、失敗時は従来の DOM ベース抽出にフォールバックします
+- `textLength` は返却文字数、`totalTextLength` は抽出できた全文字数、`truncated` は `maxChars` により打ち切られたかを示します
+- 既定の `maxChars` は 20000 です。長い技術文書でも後半セクションが落ちにくく、必要なら 500 から 50000 の範囲で調整できます
 
 必要なら次の拡張も入れられます。
 
-- Readability ベースの本文抽出
 - スクリーンショット取得
 - Playwright を使った JS レンダリング対応

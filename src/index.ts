@@ -1,10 +1,12 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { Readability } from "@mozilla/readability";
 import * as cheerio from "cheerio";
 import type { Element } from "domhandler";
+import { JSDOM } from "jsdom";
 import { z } from "zod";
 
-const DEFAULT_MAX_CHARS = 12_000;
+const DEFAULT_MAX_CHARS = 20_000;
 const DEFAULT_TIMEOUT_MS = 15_000;
 const DEFAULT_MAX_LINKS = 20;
 const USER_AGENT =
@@ -13,6 +15,12 @@ const USER_AGENT =
 type PageLink = {
   text: string;
   href: string;
+};
+
+type ContentBlock = {
+  plainText: string;
+  markdown: string;
+  isHeading: boolean;
 };
 
 type PageMetadata = {
@@ -30,11 +38,17 @@ type PageAnalysis = PageMetadata & {
   markdown: string;
   plainText: string;
   textLength: number;
+  totalTextLength: number;
+  truncated: boolean;
   links: PageLink[];
 };
 
 function normalizeWhitespace(value: string): string {
   return value.replace(/\s+/g, " ").trim();
+}
+
+function sanitizeHtml(html: string): string {
+  return html.replace(/\0/g, "");
 }
 
 function truncate(value: string, maxChars: number): string {
@@ -102,6 +116,16 @@ function cleanDocument($: cheerio.CheerioAPI): void {
       ".modal"
     ].join(", ")
   ).remove();
+}
+
+function extractReadableHtml(html: string, url: string): string | null {
+  try {
+    const dom = new JSDOM(sanitizeHtml(html), { url });
+    const article = new Readability(dom.window.document).parse();
+    return article?.content?.trim() || null;
+  } catch {
+    return null;
+  }
 }
 
 function scoreCandidate($: cheerio.CheerioAPI, element: Element): number {
@@ -172,6 +196,94 @@ function extractTextBlocks(
 
   const fallback = normalizeWhitespace(root.text());
   return fallback ? [fallback] : [];
+}
+
+function extractContentBlocks(
+  $: cheerio.CheerioAPI,
+  root: cheerio.Cheerio<Element>,
+  baseUrl: string
+): ContentBlock[] {
+  return root
+    .find("h1, h2, h3, h4, h5, h6, p, li, blockquote, pre")
+    .toArray()
+    .map((element) => {
+      const tag = element.tagName.toLowerCase();
+      const plainText = normalizeWhitespace($(element).text());
+      const markdown = renderNodeToMarkdown($, element, baseUrl);
+
+      if (!plainText || !markdown) {
+        return null;
+      }
+
+      return {
+        plainText,
+        markdown,
+        isHeading: /^h[1-6]$/.test(tag)
+      };
+    })
+    .filter((block): block is ContentBlock => block !== null);
+}
+
+function splitIntoSections(
+  blocks: ContentBlock[],
+  format: "plainText" | "markdown"
+): string[] {
+  const sections: string[] = [];
+  let current: string[] = [];
+
+  for (const block of blocks) {
+    if (block.isHeading && current.length > 0) {
+      sections.push(current.join("\n\n"));
+      current = [];
+    }
+
+    current.push(block[format]);
+  }
+
+  if (current.length > 0) {
+    sections.push(current.join("\n\n"));
+  }
+
+  return sections.filter(Boolean);
+}
+
+function buildSectionAwareExcerpt(
+  sections: string[],
+  maxChars: number
+): string {
+  const fullText = sections.join("\n\n");
+  if (fullText.length <= maxChars) {
+    return fullText;
+  }
+
+  if (sections.length === 0) {
+    return truncate(fullText, maxChars);
+  }
+
+  const result: string[] = [];
+  let remaining = maxChars;
+
+  for (let index = 0; index < sections.length && remaining > 0; index += 1) {
+    const separatorLength = result.length > 0 ? 2 : 0;
+    const sectionsLeft = sections.length - index;
+    const budget = Math.max(
+      Math.floor((remaining - separatorLength) / sectionsLeft),
+      80
+    );
+
+    const piece = truncate(sections[index], budget);
+    const consumed = piece.length + separatorLength;
+
+    if (consumed > remaining) {
+      result.push(truncate(sections[index], remaining - separatorLength));
+      break;
+    }
+
+    result.push(piece);
+    remaining -= consumed;
+  }
+
+  return result.join("\n\n");
 }
 
 function renderNodeToMarkdown(
@@ -292,18 +404,14 @@ function buildMarkdown(
   baseUrl: string,
   maxChars: number
 ): string {
-  const blocks = root
-    .find("h1, h2, h3, h4, p, li, blockquote, pre")
-    .toArray()
-    .map((element) => renderNodeToMarkdown($, element, baseUrl))
-    .filter(Boolean);
+  const blocks = extractContentBlocks($, root, baseUrl);
+  const sections = splitIntoSections(blocks, "markdown");
 
-  const markdown =
-    blocks.length > 0
-      ? blocks.join("\n\n")
-      : normalizeWhitespace(root.text());
+  if (sections.length > 0) {
+    return buildSectionAwareExcerpt(sections, maxChars);
+  }
 
-  return truncate(markdown, maxChars);
+  return truncate(normalizeWhitespace(root.text()), maxChars);
 }
 
 function extractLinks(
@@ -369,14 +477,21 @@ function analyzeHtml(params: {
   maxLinks: number;
 }): PageAnalysis {
   const metadata = extractMetadata(params);
-  const $ = cheerio.load(params.html);
+  const extractedHtml = extractReadableHtml(params.html, params.finalUrl) ?? params.html;
+  const $ = cheerio.load(extractedHtml);
   cleanDocument($);
 
   const contentRoot = selectContentRoot($);
-  const plainText = truncate(
-    extractTextBlocks($, contentRoot).join("\n\n"),
-    params.maxChars
-  );
+  const contentBlocks = extractContentBlocks($, contentRoot, params.finalUrl);
+  const plainTextSections = splitIntoSections(contentBlocks, "plainText");
+  const extractedPlainText =
+    plainTextSections.length > 0
+      ? plainTextSections.join("\n\n")
+      : extractTextBlocks($, contentRoot).join("\n\n");
+  const plainText =
+    plainTextSections.length > 0
+      ? buildSectionAwareExcerpt(plainTextSections, params.maxChars)
+      : truncate(extractedPlainText, params.maxChars);
   const markdown = buildMarkdown($, contentRoot, params.finalUrl, params.maxChars);
   const links = extractLinks($, params.finalUrl, params.maxLinks);
 
@@ -385,6 +500,8 @@ function analyzeHtml(params: {
     markdown,
     plainText,
     textLength: plainText.length,
+    totalTextLength: extractedPlainText.length,
+    truncated: extractedPlainText.length > params.maxChars,
     links
   };
 }
