@@ -12,7 +12,8 @@ Repository description:
 
 - `fetch_page` ツールで Web ページを取得
 - タイトル、description、canonical URL、見出し、主要リンクを抽出
-- 本文を Markdown とプレーンテキストの両方で返却
+- 本文を Markdown またはプレーンテキストから 1 つを選んで返却（`format` パラメータ）
+- テーブルを Markdown テーブルに変換
 - 大きいページでも Readability ベースで本文を優先抽出
 - `fetch_page_metadata` で軽量にメタ情報だけ確認できる
 - `stdio` で動くので LM Studio のローカル MCP と相性がよい
@@ -72,13 +73,17 @@ LM Studio の `mcp.json` に次のような設定を追加します。
 ```json
 {
   "url": "https://example.com",
+  "format": "markdown",
   "maxChars": 20000,
   "timeoutMs": 15000,
-  "maxLinks": 20
+  "maxLinks": 20,
+  "maxImages": 12
 }
 ```
 
-返却例:
+`format` は `markdown`（既定）または `text`。本文は選んだ形式のキー（`markdown` または `plainText`）1 つだけを返します。トークン消費を抑えるための設計です。
+
+返却例（`format: "markdown"`）:
 
 ```json
 {
@@ -92,8 +97,7 @@ LM Studio の `mcp.json` に次のような設定を追加します。
   "headings": [
     "Example Domain"
   ],
-  "markdown": "# Example Domain\n\nThis domain is for use in illustrative examples in documents.",
-  "plainText": "Example Domain\n\nThis domain is for use in illustrative examples in documents.",
+  "markdown": "# Example Domain\n\nThis domain is for use in illustrative examples in documents.\n\n| A | B |\n| --- | --- |\n| 1 | 2 |",
   "textLength": 74,
   "totalTextLength": 74,
   "truncated": false,
@@ -101,6 +105,14 @@ LM Studio の `mcp.json` に次のような設定を追加します。
     {
       "text": "More information...",
       "href": "https://www.iana.org/domains/example"
+    }
+  ],
+  "images": [
+    {
+      "src": "https://example.com/hero.png",
+      "alt": "Example hero image",
+      "title": "",
+      "caption": "Overview of the example feature"
     }
   ]
 }
@@ -117,7 +129,7 @@ LM Studio の `mcp.json` に次のような設定を追加します。
 }
 ```
 
-返却例:
+返却例（compact JSON）:
 
 ```json
 {
@@ -136,13 +148,19 @@ LM Studio の `mcp.json` に次のような設定を追加します。
 
 ## 補足
 
-- HTML 以外の content-type はエラーにします
+- `text/html` と `application/xhtml+xml` 以外の content-type はエラーにします
+- HTTP status が 400 以上のときは `isError: true` で返します（本文解析結果はそのまま含まれます）
 - JavaScript 実行後のレンダリングは行いません
 - ログイン必須ページや bot 対策の強いサイトでは取得できない場合があります
 - 軽量さ優先のため、要約やブラウザ操作は MCP サーバー側では行いません
-- `fetch_page` は Readability による本文抽出を優先し、失敗時は従来の DOM ベース抽出にフォールバックします
+- `fetch_page` は Readability による本文抽出を優先し、失敗時・見出しの大半が失われる場合は DOM ベース抽出にフォールバックします
+- `format` で本文は Markdown かプレーンテキストのどちらか一方だけを返します
+- `format: "markdown"` 时、テーブルはパイプ区切りの Markdown テーブルに変換されます（h5/h6 見出しも保持されます）
+- 返却 JSON はインデントなしの compact 形式です（LM Studio 側のトークン節約）
 - `textLength` は返却文字数、`totalTextLength` は抽出できた全文字数、`truncated` は `maxChars` により打ち切られたかを示します
 - 既定の `maxChars` は 20000 です。長い技術文書でも後半セクションが落ちにくく、必要なら 500 から 50000 の範囲で調整できます
+- `images` には本文領域から抽出した画像の `src`、`alt`、`title`、`figcaption` を返します
+- `maxImages` の既定値は 12 です。画像そのもののダウンロードや OCR は行いません
 
 必要なら次の拡張も入れられます。
 

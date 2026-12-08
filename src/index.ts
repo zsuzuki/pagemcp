@@ -9,12 +9,25 @@ import { z } from "zod";
 const DEFAULT_MAX_CHARS = 20_000;
 const DEFAULT_TIMEOUT_MS = 15_000;
 const DEFAULT_MAX_LINKS = 20;
+const DEFAULT_MAX_IMAGES = 12;
 const USER_AGENT =
-  "PageMCP/0.1 (+https://modelcontextprotocol.io; LM Studio tool server)";
+  "PageMCP/0.3 (+https://modelcontextprotocol.io; LM Studio tool server)";
+
+const CONTENT_BLOCK_SELECTOR =
+  "h1, h2, h3, h4, h5, h6, p, li, blockquote, pre, table";
+
+const HTML_CONTENT_TYPE_PATTERN = /text\/html|application\/xhtml\+xml/i;
 
 type PageLink = {
   text: string;
   href: string;
+};
+
+type PageImage = {
+  src: string;
+  alt: string;
+  title: string;
+  caption: string;
 };
 
 type ContentBlock = {
@@ -35,12 +48,13 @@ type PageMetadata = {
 };
 
 type PageAnalysis = PageMetadata & {
-  markdown: string;
-  plainText: string;
+  markdown?: string;
+  plainText?: string;
   textLength: number;
   totalTextLength: number;
   truncated: boolean;
   links: PageLink[];
+  images: PageImage[];
 };
 
 function normalizeWhitespace(value: string): string {
@@ -128,6 +142,26 @@ function extractReadableHtml(html: string, url: string): string | null {
   }
 }
 
+// Readability can drop most headings on some markup (e.g. Parsoid HTML used by
+// Wikipedia). When it loses the majority of headings, prefer the raw HTML so
+// that DOM-based extraction keeps the section structure.
+function chooseExtractedHtml(html: string, url: string): string {
+  const readableHtml = extractReadableHtml(html, url);
+  if (!readableHtml) {
+    return html;
+  }
+
+  const headingSelector = "h1, h2, h3";
+  const readableHeadings = cheerio.load(readableHtml)(headingSelector).length;
+  const originalHeadings = cheerio.load(html)(headingSelector).length;
+
+  if (readableHeadings >= 6 || readableHeadings * 2 >= originalHeadings) {
+    return readableHtml;
+  }
+
+  return html;
+}
+
 function scoreCandidate($: cheerio.CheerioAPI, element: Element): number {
   const node = $(element);
   const text = normalizeWhitespace(node.text());
@@ -185,8 +219,9 @@ function extractTextBlocks(
   root: cheerio.Cheerio<Element>
 ): string[] {
   const blocks = root
-    .find("h1, h2, h3, h4, h5, h6, p, li, blockquote, pre")
+    .find(CONTENT_BLOCK_SELECTOR)
     .toArray()
+    .filter((element) => isBlockElement($, element))
     .map((element) => normalizeWhitespace($(element).text()))
     .filter(Boolean);
 
@@ -198,17 +233,75 @@ function extractTextBlocks(
   return fallback ? [fallback] : [];
 }
 
+function isBlockElement(
+  $: cheerio.CheerioAPI,
+  element: Element
+): boolean {
+  const tag = element.tagName.toLowerCase();
+  return tag === "table" || $(element).closest("table").length === 0;
+}
+
+function tableCellMatrix(
+  $: cheerio.CheerioAPI,
+  node: cheerio.Cheerio<Element>
+): string[][] {
+  return node
+    .find("tr")
+    .toArray()
+    .map((row) =>
+      $(row)
+        .find("th, td")
+        .toArray()
+        .map((cell) => normalizeWhitespace($(cell).text()))
+    )
+    .filter((row) => row.length > 0);
+}
+
+function renderTableToPlainText(matrix: string[][]): string {
+  return matrix.map((row) => row.join(" | ")).join("\n");
+}
+
+function renderTableToMarkdown(
+  $: cheerio.CheerioAPI,
+  node: cheerio.Cheerio<Element>
+): string {
+  const matrix = tableCellMatrix($, node);
+  if (matrix.length === 0) {
+    return "";
+  }
+
+  const columnCount = Math.max(...matrix.map((row) => row.length));
+  const renderRow = (row: string[]): string =>
+    `| ${[
+      ...row,
+      ...Array(Math.max(columnCount - row.length, 0)).fill("")
+    ]
+      .map((cell) => cell.replace(/\|/g, "\\|"))
+      .join(" | ")} |`;
+
+  return [
+    renderRow(matrix[0]),
+    `| ${Array(columnCount).fill("---").join(" | ")} |`,
+    ...matrix.slice(1).map(renderRow)
+  ].join("\n");
+}
+
 function extractContentBlocks(
   $: cheerio.CheerioAPI,
   root: cheerio.Cheerio<Element>,
   baseUrl: string
 ): ContentBlock[] {
   return root
-    .find("h1, h2, h3, h4, h5, h6, p, li, blockquote, pre")
+    .find(CONTENT_BLOCK_SELECTOR)
     .toArray()
+    .filter((element) => isBlockElement($, element))
     .map((element) => {
       const tag = element.tagName.toLowerCase();
-      const plainText = normalizeWhitespace($(element).text());
+      const matrix =
+        tag === "table" ? tableCellMatrix($, $(element)) : null;
+      const plainText = matrix
+        ? renderTableToPlainText(matrix)
+        : normalizeWhitespace($(element).text());
       const markdown = renderNodeToMarkdown($, element, baseUrl);
 
       if (!plainText || !markdown) {
@@ -294,10 +387,14 @@ function renderNodeToMarkdown(
   const node = $(element);
   const tag = element.tagName.toLowerCase();
 
-  if (tag === "h1" || tag === "h2" || tag === "h3" || tag === "h4") {
+  if (/^h[1-6]$/.test(tag)) {
     const level = Number(tag.slice(1));
     const text = normalizeWhitespace(node.text());
     return text ? `${"#".repeat(level)} ${text}` : "";
+  }
+
+  if (tag === "table") {
+    return renderTableToMarkdown($, node);
   }
 
   if (tag === "p" || tag === "blockquote") {
@@ -398,20 +495,22 @@ function renderInlineMarkdown(
   return normalizeWhitespace(parts.join(" "));
 }
 
-function buildMarkdown(
-  $: cheerio.CheerioAPI,
-  root: cheerio.Cheerio<Element>,
-  baseUrl: string,
+function buildBody(
+  contentBlocks: ContentBlock[],
+  fallbackText: string,
+  format: "markdown" | "text",
   maxChars: number
 ): string {
-  const blocks = extractContentBlocks($, root, baseUrl);
-  const sections = splitIntoSections(blocks, "markdown");
+  const sections = splitIntoSections(
+    contentBlocks,
+    format === "markdown" ? "markdown" : "plainText"
+  );
 
   if (sections.length > 0) {
     return buildSectionAwareExcerpt(sections, maxChars);
   }
 
-  return truncate(normalizeWhitespace(root.text()), maxChars);
+  return truncate(normalizeWhitespace(fallbackText), maxChars);
 }
 
 function extractLinks(
@@ -432,6 +531,42 @@ function extractLinks(
     })
     .filter((link): link is PageLink => link !== null)
     .slice(0, maxLinks);
+}
+
+function extractImages(
+  $: cheerio.CheerioAPI,
+  root: cheerio.Cheerio<Element>,
+  finalUrl: string,
+  maxImages: number
+): PageImage[] {
+  const seen = new Set<string>();
+
+  return root
+    .find("img[src]")
+    .toArray()
+    .map((element) => {
+      const node = $(element);
+      const src = toAbsoluteUrl(node.attr("src"), finalUrl);
+      if (!src || seen.has(src)) {
+        return null;
+      }
+
+      seen.add(src);
+
+      const alt = normalizeWhitespace(node.attr("alt") ?? "");
+      const title = normalizeWhitespace(node.attr("title") ?? "");
+      const figure = node.closest("figure");
+      const caption = normalizeWhitespace(figure.find("figcaption").first().text());
+
+      return {
+        src,
+        alt,
+        title,
+        caption
+      };
+    })
+    .filter((image): image is PageImage => image !== null)
+    .slice(0, maxImages);
 }
 
 function extractMetadata(params: {
@@ -475,35 +610,45 @@ function analyzeHtml(params: {
   html: string;
   maxChars: number;
   maxLinks: number;
+  maxImages: number;
+  format: "markdown" | "text";
 }): PageAnalysis {
   const metadata = extractMetadata(params);
-  const extractedHtml = extractReadableHtml(params.html, params.finalUrl) ?? params.html;
+  const extractedHtml = chooseExtractedHtml(params.html, params.finalUrl);
   const $ = cheerio.load(extractedHtml);
   cleanDocument($);
 
   const contentRoot = selectContentRoot($);
   const contentBlocks = extractContentBlocks($, contentRoot, params.finalUrl);
-  const plainTextSections = splitIntoSections(contentBlocks, "plainText");
-  const extractedPlainText =
-    plainTextSections.length > 0
-      ? plainTextSections.join("\n\n")
+  const fallbackText =
+    contentBlocks.length > 0
+      ? splitIntoSections(contentBlocks, "plainText").join("\n\n")
       : extractTextBlocks($, contentRoot).join("\n\n");
-  const plainText =
-    plainTextSections.length > 0
-      ? buildSectionAwareExcerpt(plainTextSections, params.maxChars)
-      : truncate(extractedPlainText, params.maxChars);
-  const markdown = buildMarkdown($, contentRoot, params.finalUrl, params.maxChars);
+  const body = buildBody(
+    contentBlocks,
+    fallbackText,
+    params.format,
+    params.maxChars
+  );
   const links = extractLinks($, params.finalUrl, params.maxLinks);
+  const images = extractImages($, contentRoot, params.finalUrl, params.maxImages);
 
-  return {
+  const analysis: PageAnalysis = {
     ...metadata,
-    markdown,
-    plainText,
-    textLength: plainText.length,
-    totalTextLength: extractedPlainText.length,
-    truncated: extractedPlainText.length > params.maxChars,
-    links
+    textLength: body.length,
+    totalTextLength: fallbackText.length,
+    truncated: fallbackText.length > params.maxChars,
+    links,
+    images
   };
+
+  if (params.format === "markdown") {
+    analysis.markdown = body;
+  } else {
+    analysis.plainText = body;
+  }
+
+  return analysis;
 }
 
 async function fetchHtml(params: {
@@ -529,7 +674,7 @@ async function fetchHtml(params: {
     });
 
     const contentType = response.headers.get("content-type");
-    if (contentType && !contentType.includes("text/html")) {
+    if (contentType && !HTML_CONTENT_TYPE_PATTERN.test(contentType)) {
       throw new Error(`Unsupported content type: ${contentType}`);
     }
 
@@ -557,14 +702,10 @@ function createErrorResult(url: string, error: unknown) {
     content: [
       {
         type: "text" as const,
-        text: JSON.stringify(
-          {
-            url,
-            error: message
-          },
-          null,
-          2
-        )
+        text: JSON.stringify({
+          url,
+          error: message
+        })
       }
     ],
     isError: true
@@ -573,7 +714,7 @@ function createErrorResult(url: string, error: unknown) {
 
 const server = new McpServer({
   name: "pagemcp",
-  version: "0.2.0"
+  version: "0.3.0"
 });
 
 server.registerTool(
@@ -581,9 +722,15 @@ server.registerTool(
   {
     title: "Fetch page content",
     description:
-      "Fetches an HTML page from a URL and returns metadata, extracted markdown, plain text, and key links.",
+      "Fetches an HTML page from a URL and returns metadata, the page body as either markdown or plain text (selected via format), and key links. Tables are converted to markdown tables. Returns isError when the HTTP status is 400 or higher.",
     inputSchema: {
       url: z.string().url().describe("The page URL to fetch."),
+      format: z
+        .enum(["markdown", "text"])
+        .default("markdown")
+        .describe(
+          "Body format to return. Only one of markdown or plainText is included to save tokens."
+        ),
       maxChars: z
         .number()
         .int()
@@ -604,10 +751,17 @@ server.registerTool(
         .min(0)
         .max(100)
         .default(DEFAULT_MAX_LINKS)
-        .describe("Maximum number of links to include in the result.")
+        .describe("Maximum number of links to include in the result."),
+      maxImages: z
+        .number()
+        .int()
+        .min(0)
+        .max(100)
+        .default(DEFAULT_MAX_IMAGES)
+        .describe("Maximum number of images to include in the result.")
     }
   },
-  async ({ url, maxChars, timeoutMs, maxLinks }) => {
+  async ({ url, format, maxChars, timeoutMs, maxLinks, maxImages }) => {
     try {
       const response = await fetchHtml({ url, timeoutMs });
       const analysis = analyzeHtml({
@@ -617,16 +771,19 @@ server.registerTool(
         contentType: response.contentType,
         html: response.html,
         maxChars,
-        maxLinks
+        maxLinks,
+        maxImages,
+        format
       });
 
       return {
         content: [
           {
             type: "text",
-            text: JSON.stringify(analysis, null, 2)
+            text: JSON.stringify(analysis)
           }
-        ]
+        ],
+        isError: response.status >= 400
       };
     } catch (error) {
       return createErrorResult(url, error);
@@ -639,7 +796,7 @@ server.registerTool(
   {
     title: "Fetch page metadata",
     description:
-      "Fetches an HTML page from a URL and returns only lightweight metadata such as title, description, headings, and canonical URL.",
+      "Fetches an HTML page from a URL and returns only lightweight metadata such as title, description, headings, and canonical URL. Returns isError when the HTTP status is 400 or higher.",
     inputSchema: {
       url: z.string().url().describe("The page URL to fetch."),
       timeoutMs: z
@@ -666,9 +823,10 @@ server.registerTool(
         content: [
           {
             type: "text",
-            text: JSON.stringify(metadata, null, 2)
+            text: JSON.stringify(metadata)
           }
-        ]
+        ],
+        isError: response.status >= 400
       };
     } catch (error) {
       return createErrorResult(url, error);
