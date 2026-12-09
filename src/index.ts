@@ -11,13 +11,14 @@ const DEFAULT_TIMEOUT_MS = 15_000;
 const DEFAULT_MAX_LINKS = 20;
 const DEFAULT_MAX_IMAGES = 12;
 const USER_AGENT =
-  "PageMCP/0.4 (+https://modelcontextprotocol.io; LM Studio tool server)";
+  "PageMCP/0.5 (+https://modelcontextprotocol.io; LM Studio tool server)";
 
 const CONTENT_BLOCK_SELECTOR =
   "h1, h2, h3, h4, h5, h6, p, li, blockquote, pre, table";
 
 const HTML_CONTENT_TYPE_PATTERN = /text\/html|application\/xhtml\+xml/i;
 const JSON_CONTENT_TYPE_PATTERN = /application\/[\w.+-]*json/i;
+const TEXT_CONTENT_TYPE_PATTERN = /text\/plain|text\/(x-)?markdown/i;
 
 type PageLink = {
   text: string;
@@ -56,6 +57,20 @@ type PageAnalysis = PageMetadata & {
   truncated: boolean;
   links: PageLink[];
   images: PageImage[];
+};
+
+type TextAnalysis = {
+  url: string;
+  finalUrl: string;
+  status: number;
+  contentType: string | null;
+  title: string;
+  headings: string[];
+  markdown?: string;
+  plainText?: string;
+  textLength: number;
+  totalTextLength: number;
+  truncated: boolean;
 };
 
 type JsonAnalysis = {
@@ -665,6 +680,74 @@ function analyzeHtml(params: {
   return analysis;
 }
 
+function isMarkdownResource(contentType: string | null, url: string): boolean {
+  if (contentType && /text\/(x-)?markdown/i.test(contentType)) {
+    return true;
+  }
+
+  // Many servers (e.g. raw.githubusercontent.com) serve .md files as text/plain.
+  try {
+    return /text\/plain/i.test(contentType ?? "") && /\.mdx?$/i.test(
+      new URL(url).pathname
+    );
+  } catch {
+    return false;
+  }
+}
+
+function analyzeText(params: {
+  sourceUrl: string;
+  finalUrl: string;
+  status: number;
+  contentType: string | null;
+  body: string;
+  maxChars: number;
+  includeBody: boolean;
+}): TextAnalysis {
+  const isMarkdown = isMarkdownResource(params.contentType, params.sourceUrl);
+
+  const headings = isMarkdown
+    ? (params.body.match(/^#{1,6}\s+.+$/gm) ?? [])
+        .map((line) => normalizeWhitespace(line.replace(/^#{1,6}\s+/, "")))
+        .filter(Boolean)
+        .slice(0, 20)
+    : [];
+
+  const firstHeading = headings[0] ?? "";
+  const firstLine =
+    (params.body.match(/^\s*\S.*$/m) ?? [""])[0].replace(/^\s+/, "");
+  const title = normalizeWhitespace(firstHeading || firstLine).slice(0, 200);
+
+  const truncated = params.body.length > params.maxChars;
+  const analysis: TextAnalysis = {
+    url: params.sourceUrl,
+    finalUrl: params.finalUrl,
+    status: params.status,
+    contentType: params.contentType,
+    title,
+    headings,
+    textLength: params.includeBody
+      ? Math.min(params.body.length, params.maxChars)
+      : 0,
+    totalTextLength: params.body.length,
+    truncated
+  };
+
+  if (params.includeBody) {
+    const body = truncated
+      ? `${params.body.slice(0, params.maxChars)}...`
+      : params.body;
+
+    if (isMarkdown) {
+      analysis.markdown = body;
+    } else {
+      analysis.plainText = body;
+    }
+  }
+
+  return analysis;
+}
+
 function describeJson(body: string): {
   formatted: string;
   jsonRootType: string;
@@ -751,7 +834,8 @@ async function fetchResource(params: {
     const response = await fetch(params.url, {
       headers: {
         "user-agent": USER_AGENT,
-        accept: "text/html,application/xhtml+xml,application/json"
+        accept:
+          "text/html,application/xhtml+xml,application/json,text/plain,text/markdown"
       },
       redirect: "follow",
       signal: controller.signal
@@ -761,7 +845,8 @@ async function fetchResource(params: {
     if (
       contentType &&
       !HTML_CONTENT_TYPE_PATTERN.test(contentType) &&
-      !JSON_CONTENT_TYPE_PATTERN.test(contentType)
+      !JSON_CONTENT_TYPE_PATTERN.test(contentType) &&
+      !TEXT_CONTENT_TYPE_PATTERN.test(contentType)
     ) {
       throw new Error(`Unsupported content type: ${contentType}`);
     }
@@ -802,7 +887,7 @@ function createErrorResult(url: string, error: unknown) {
 
 const server = new McpServer({
   name: "pagemcp",
-  version: "0.4.0"
+  version: "0.5.0"
 });
 
 server.registerTool(
@@ -810,14 +895,14 @@ server.registerTool(
   {
     title: "Fetch page content",
     description:
-      "Fetches a page from a URL. HTML pages return metadata, the body as either markdown or plain text (selected via format), and key links; tables are converted to markdown tables. JSON endpoints (application/json and variants) return a prettified json body plus root type and top-level keys. Returns isError when the HTTP status is 400 or higher.",
+      "Fetches a resource from a URL. HTML pages return metadata, the body as either markdown or plain text (selected via format), and key links; tables are converted to markdown tables. JSON endpoints (application/json and variants) return a prettified json body plus root type and top-level keys. Plain text and markdown files return the raw text body with a detected title and headings for markdown. Returns isError when the HTTP status is 400 or higher.",
     inputSchema: {
       url: z.string().url().describe("The page URL to fetch."),
       format: z
         .enum(["markdown", "text"])
         .default("markdown")
         .describe(
-          "Body format to return for HTML pages. Only one of markdown or plainText is included to save tokens. Ignored for JSON endpoints."
+          "Body format to return for HTML pages. Only one of markdown or plainText is included to save tokens. Ignored for JSON and text resources."
         ),
       maxChars: z
         .number()
@@ -878,6 +963,31 @@ server.registerTool(
         };
       }
 
+      if (
+        response.contentType !== null &&
+        TEXT_CONTENT_TYPE_PATTERN.test(response.contentType)
+      ) {
+        const analysis = analyzeText({
+          sourceUrl: url,
+          finalUrl: response.finalUrl,
+          status: response.status,
+          contentType: response.contentType,
+          body: response.body,
+          maxChars,
+          includeBody: true
+        });
+
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify(analysis)
+            }
+          ],
+          isError: response.status >= 400
+        };
+      }
+
       const analysis = analyzeHtml({
         sourceUrl: url,
         finalUrl: response.finalUrl,
@@ -910,7 +1020,7 @@ server.registerTool(
   {
     title: "Fetch page metadata",
     description:
-      "Fetches a page from a URL and returns only lightweight metadata. HTML pages return title, description, headings, and canonical URL; JSON endpoints return root type, top-level keys, and payload size. Returns isError when the HTTP status is 400 or higher.",
+      "Fetches a resource from a URL and returns only lightweight metadata. HTML pages return title, description, headings, and canonical URL; JSON endpoints return root type, top-level keys, and payload size; text resources return a detected title, markdown headings, and payload size. Returns isError when the HTTP status is 400 or higher.",
     inputSchema: {
       url: z.string().url().describe("The page URL to fetch."),
       timeoutMs: z
@@ -939,7 +1049,18 @@ server.registerTool(
             maxChars: DEFAULT_MAX_CHARS,
             includeJson: false
           })
-        : extractMetadata({
+        : response.contentType !== null &&
+            TEXT_CONTENT_TYPE_PATTERN.test(response.contentType)
+          ? analyzeText({
+              sourceUrl: url,
+              finalUrl: response.finalUrl,
+              status: response.status,
+              contentType: response.contentType,
+              body: response.body,
+              maxChars: DEFAULT_MAX_CHARS,
+              includeBody: false
+            })
+          : extractMetadata({
             sourceUrl: url,
             finalUrl: response.finalUrl,
             status: response.status,

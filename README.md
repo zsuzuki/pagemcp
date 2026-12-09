@@ -17,6 +17,7 @@ Repository description:
 - 大きいページでも Readability ベースで本文を優先抽出
 - `fetch_page_metadata` で軽量にメタ情報だけ確認できる
 - JSON API（`application/json` 系）も取得でき、整形済み JSON とルート型・最上位キーを返却
+- `.txt` / `.md` のようなテキストファイルも取得でき、Markdown は見出し抽出つきで返却
 - `stdio` で動くので LM Studio のローカル MCP と相性がよい
 
 ## セットアップ
@@ -82,7 +83,7 @@ LM Studio の `mcp.json` に次のような設定を追加します。
 }
 ```
 
-`format` は `markdown`（既定）または `text`。本文は選んだ形式のキー（`markdown` または `plainText`）1 つだけを返します。トークン消費を抑えるための設計です。JSON API の場合は無視されます。
+`format` は `markdown`（既定）または `text`。本文は選んだ形式のキー（`markdown` または `plainText`）1 つだけを返します。トークン消費を抑えるための設計です。JSON API・テキスト資源では無視されます。
 
 返却例（`format: "markdown"`）:
 
@@ -138,6 +139,27 @@ JSON API（例: `https://example.com/api/todos/1`）の返却例:
 
 `json` は整形（2スペースインデント）済みで、`maxChars` を超える場合は打ち切られます。配列の場合は `jsonKeys` に `length: N` が入ります。
 
+テキストファイル（`.txt` / `.md`）の返却例:
+
+```json
+{
+  "url": "https://example.com/README.md",
+  "finalUrl": "https://example.com/README.md",
+  "status": 200,
+  "contentType": "text/plain; charset=utf-8",
+  "title": "My Project",
+  "headings": ["My Project", "Installing", "Usage"],
+  "markdown": "# My Project\n\n...",
+  "textLength": 1200,
+  "totalTextLength": 1200,
+  "truncated": false
+}
+```
+
+- `text/plain` は `plainText` キー、`text/markdown`（および `.md` / `.mdx` 拡張子の `text/plain`）は `markdown` キーに入ります
+- Markdown の場合は `#` 見出しから `title` と `headings`（最大20件）を抽出します。プレーンテキストの `title` は最初の非空行です
+- 本文はそのまま（生テキスト）で、`maxChars` を超えると打ち切られます
+
 ### `fetch_page_metadata`
 
 入力:
@@ -182,9 +204,11 @@ JSON API の場合は本文を含めず、ライトウェイトな情報のみ�
 }
 ```
 
+テキスト資源の場合は `title`・`headings`・サイズのみを返します（本文なし）。
+
 ## 補足
 
-- `text/html`、`application/xhtml+xml`、`application/json` 系（`application/hal+json` などのバリアント含む）以外の content-type はエラーにします
+- `text/html`、`application/xhtml+xml`、`application/json` 系（`application/hal+json` などのバリアント含む）、`text/plain`、`text/markdown` 以外の content-type はエラーにします
 - JSON レスポンスがパースできない場合もエラーにはせず、生テキストのまま `jsonRootType: "unknown"` で返します
 - HTTP status が 400 以上のときは `isError: true` で返します（本文解析結果はそのまま含まれます）
 - JavaScript 実行後のレンダリングは行いません

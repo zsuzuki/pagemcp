@@ -1,6 +1,6 @@
 {
   "name": "pagemcp",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "An MCP server for fetching and analyzing web pages from a URL.",
   "type": "module",
   "main": "dist/index.js",
