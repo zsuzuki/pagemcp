@@ -16,6 +16,7 @@ Repository description:
 - テーブルを Markdown テーブルに変換
 - 大きいページでも Readability ベースで本文を優先抽出
 - `fetch_page_metadata` で軽量にメタ情報だけ確認できる
+- JSON API（`application/json` 系）も取得でき、整形済み JSON とルート型・最上位キーを返却
 - `stdio` で動くので LM Studio のローカル MCP と相性がよい
 
 ## セットアップ
@@ -81,7 +82,7 @@ LM Studio の `mcp.json` に次のような設定を追加します。
 }
 ```
 
-`format` は `markdown`（既定）または `text`。本文は選んだ形式のキー（`markdown` または `plainText`）1 つだけを返します。トークン消費を抑えるための設計です。
+`format` は `markdown`（既定）または `text`。本文は選んだ形式のキー（`markdown` または `plainText`）1 つだけを返します。トークン消費を抑えるための設計です。JSON API の場合は無視されます。
 
 返却例（`format: "markdown"`）:
 
@@ -118,6 +119,25 @@ LM Studio の `mcp.json` に次のような設定を追加します。
 }
 ```
 
+JSON API（例: `https://example.com/api/todos/1`）の返却例:
+
+```json
+{
+  "url": "https://example.com/api/todos/1",
+  "finalUrl": "https://example.com/api/todos/1",
+  "status": 200,
+  "contentType": "application/json",
+  "jsonRootType": "object",
+  "jsonKeys": ["userId", "id", "title", "completed"],
+  "json": "{\n  \"userId\": 1,\n  \"id\": 1,\n  \"title\": \"...\",\n  \"completed\": false\n}",
+  "textLength": 84,
+  "totalTextLength": 84,
+  "truncated": false
+}
+```
+
+`json` は整形（2スペースインデント）済みで、`maxChars` を超える場合は打ち切られます。配列の場合は `jsonKeys` に `length: N` が入ります。
+
 ### `fetch_page_metadata`
 
 入力:
@@ -146,9 +166,26 @@ LM Studio の `mcp.json` に次のような設定を追加します。
 }
 ```
 
+JSON API の場合は本文を含めず、ライトウェイトな情報のみ返します:
+
+```json
+{
+  "url": "https://example.com/api/todos",
+  "finalUrl": "https://example.com/api/todos",
+  "status": 200,
+  "contentType": "application/json",
+  "jsonRootType": "array",
+  "jsonKeys": ["length: 20"],
+  "textLength": 0,
+  "totalTextLength": 2271,
+  "truncated": false
+}
+```
+
 ## 補足
 
-- `text/html` と `application/xhtml+xml` 以外の content-type はエラーにします
+- `text/html`、`application/xhtml+xml`、`application/json` 系（`application/hal+json` などのバリアント含む）以外の content-type はエラーにします
+- JSON レスポンスがパースできない場合もエラーにはせず、生テキストのまま `jsonRootType: "unknown"` で返します
 - HTTP status が 400 以上のときは `isError: true` で返します（本文解析結果はそのまま含まれます）
 - JavaScript 実行後のレンダリングは行いません
 - ログイン必須ページや bot 対策の強いサイトでは取得できない場合があります

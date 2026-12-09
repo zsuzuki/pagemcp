@@ -11,12 +11,13 @@ const DEFAULT_TIMEOUT_MS = 15_000;
 const DEFAULT_MAX_LINKS = 20;
 const DEFAULT_MAX_IMAGES = 12;
 const USER_AGENT =
-  "PageMCP/0.3 (+https://modelcontextprotocol.io; LM Studio tool server)";
+  "PageMCP/0.4 (+https://modelcontextprotocol.io; LM Studio tool server)";
 
 const CONTENT_BLOCK_SELECTOR =
   "h1, h2, h3, h4, h5, h6, p, li, blockquote, pre, table";
 
 const HTML_CONTENT_TYPE_PATTERN = /text\/html|application\/xhtml\+xml/i;
+const JSON_CONTENT_TYPE_PATTERN = /application\/[\w.+-]*json/i;
 
 type PageLink = {
   text: string;
@@ -55,6 +56,19 @@ type PageAnalysis = PageMetadata & {
   truncated: boolean;
   links: PageLink[];
   images: PageImage[];
+};
+
+type JsonAnalysis = {
+  url: string;
+  finalUrl: string;
+  status: number;
+  contentType: string | null;
+  jsonRootType: string;
+  jsonKeys: string[];
+  json?: string;
+  textLength: number;
+  totalTextLength: number;
+  truncated: boolean;
 };
 
 function normalizeWhitespace(value: string): string {
@@ -651,11 +665,81 @@ function analyzeHtml(params: {
   return analysis;
 }
 
-async function fetchHtml(params: {
+function describeJson(body: string): {
+  formatted: string;
+  jsonRootType: string;
+  jsonKeys: string[];
+} {
+  try {
+    const parsed = JSON.parse(body);
+
+    if (Array.isArray(parsed)) {
+      return {
+        formatted: JSON.stringify(parsed, null, 2),
+        jsonRootType: "array",
+        jsonKeys: [`length: ${parsed.length}`]
+      };
+    }
+
+    if (parsed !== null && typeof parsed === "object") {
+      return {
+        formatted: JSON.stringify(parsed, null, 2),
+        jsonRootType: "object",
+        jsonKeys: Object.keys(parsed)
+      };
+    }
+
+    return {
+      formatted: JSON.stringify(parsed),
+      jsonRootType: parsed === null ? "null" : typeof parsed,
+      jsonKeys: []
+    };
+  } catch {
+    return {
+      formatted: body,
+      jsonRootType: "unknown",
+      jsonKeys: []
+    };
+  }
+}
+
+function analyzeJson(params: {
+  sourceUrl: string;
+  finalUrl: string;
+  status: number;
+  contentType: string | null;
+  body: string;
+  maxChars: number;
+  includeJson: boolean;
+}): JsonAnalysis {
+  const { formatted, jsonRootType, jsonKeys } = describeJson(params.body);
+  const truncated = formatted.length > params.maxChars;
+  const analysis: JsonAnalysis = {
+    url: params.sourceUrl,
+    finalUrl: params.finalUrl,
+    status: params.status,
+    contentType: params.contentType,
+    jsonRootType,
+    jsonKeys,
+    textLength: params.includeJson
+      ? Math.min(formatted.length, params.maxChars)
+      : 0,
+    totalTextLength: formatted.length,
+    truncated
+  };
+
+  if (params.includeJson) {
+    analysis.json = truncated ? truncate(formatted, params.maxChars) : formatted;
+  }
+
+  return analysis;
+}
+
+async function fetchResource(params: {
   url: string;
   timeoutMs: number;
 }): Promise<{
-  html: string;
+  body: string;
   finalUrl: string;
   status: number;
   contentType: string | null;
@@ -667,19 +751,23 @@ async function fetchHtml(params: {
     const response = await fetch(params.url, {
       headers: {
         "user-agent": USER_AGENT,
-        accept: "text/html,application/xhtml+xml"
+        accept: "text/html,application/xhtml+xml,application/json"
       },
       redirect: "follow",
       signal: controller.signal
     });
 
     const contentType = response.headers.get("content-type");
-    if (contentType && !HTML_CONTENT_TYPE_PATTERN.test(contentType)) {
+    if (
+      contentType &&
+      !HTML_CONTENT_TYPE_PATTERN.test(contentType) &&
+      !JSON_CONTENT_TYPE_PATTERN.test(contentType)
+    ) {
       throw new Error(`Unsupported content type: ${contentType}`);
     }
 
     return {
-      html: await response.text(),
+      body: await response.text(),
       finalUrl: response.url,
       status: response.status,
       contentType
@@ -714,7 +802,7 @@ function createErrorResult(url: string, error: unknown) {
 
 const server = new McpServer({
   name: "pagemcp",
-  version: "0.3.0"
+  version: "0.4.0"
 });
 
 server.registerTool(
@@ -722,14 +810,14 @@ server.registerTool(
   {
     title: "Fetch page content",
     description:
-      "Fetches an HTML page from a URL and returns metadata, the page body as either markdown or plain text (selected via format), and key links. Tables are converted to markdown tables. Returns isError when the HTTP status is 400 or higher.",
+      "Fetches a page from a URL. HTML pages return metadata, the body as either markdown or plain text (selected via format), and key links; tables are converted to markdown tables. JSON endpoints (application/json and variants) return a prettified json body plus root type and top-level keys. Returns isError when the HTTP status is 400 or higher.",
     inputSchema: {
       url: z.string().url().describe("The page URL to fetch."),
       format: z
         .enum(["markdown", "text"])
         .default("markdown")
         .describe(
-          "Body format to return. Only one of markdown or plainText is included to save tokens."
+          "Body format to return for HTML pages. Only one of markdown or plainText is included to save tokens. Ignored for JSON endpoints."
         ),
       maxChars: z
         .number()
@@ -763,13 +851,39 @@ server.registerTool(
   },
   async ({ url, format, maxChars, timeoutMs, maxLinks, maxImages }) => {
     try {
-      const response = await fetchHtml({ url, timeoutMs });
+      const response = await fetchResource({ url, timeoutMs });
+      const isJson =
+        response.contentType !== null &&
+        JSON_CONTENT_TYPE_PATTERN.test(response.contentType);
+
+      if (isJson) {
+        const analysis = analyzeJson({
+          sourceUrl: url,
+          finalUrl: response.finalUrl,
+          status: response.status,
+          contentType: response.contentType,
+          body: response.body,
+          maxChars,
+          includeJson: true
+        });
+
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify(analysis)
+            }
+          ],
+          isError: response.status >= 400
+        };
+      }
+
       const analysis = analyzeHtml({
         sourceUrl: url,
         finalUrl: response.finalUrl,
         status: response.status,
         contentType: response.contentType,
-        html: response.html,
+        html: response.body,
         maxChars,
         maxLinks,
         maxImages,
@@ -796,7 +910,7 @@ server.registerTool(
   {
     title: "Fetch page metadata",
     description:
-      "Fetches an HTML page from a URL and returns only lightweight metadata such as title, description, headings, and canonical URL. Returns isError when the HTTP status is 400 or higher.",
+      "Fetches a page from a URL and returns only lightweight metadata. HTML pages return title, description, headings, and canonical URL; JSON endpoints return root type, top-level keys, and payload size. Returns isError when the HTTP status is 400 or higher.",
     inputSchema: {
       url: z.string().url().describe("The page URL to fetch."),
       timeoutMs: z
@@ -810,20 +924,34 @@ server.registerTool(
   },
   async ({ url, timeoutMs }) => {
     try {
-      const response = await fetchHtml({ url, timeoutMs });
-      const metadata = extractMetadata({
-        sourceUrl: url,
-        finalUrl: response.finalUrl,
-        status: response.status,
-        contentType: response.contentType,
-        html: response.html
-      });
+      const response = await fetchResource({ url, timeoutMs });
+      const isJson =
+        response.contentType !== null &&
+        JSON_CONTENT_TYPE_PATTERN.test(response.contentType);
+
+      const payload = isJson
+        ? analyzeJson({
+            sourceUrl: url,
+            finalUrl: response.finalUrl,
+            status: response.status,
+            contentType: response.contentType,
+            body: response.body,
+            maxChars: DEFAULT_MAX_CHARS,
+            includeJson: false
+          })
+        : extractMetadata({
+            sourceUrl: url,
+            finalUrl: response.finalUrl,
+            status: response.status,
+            contentType: response.contentType,
+            html: response.body
+          });
 
       return {
         content: [
           {
             type: "text",
-            text: JSON.stringify(metadata)
+            text: JSON.stringify(payload)
           }
         ],
         isError: response.status >= 400
