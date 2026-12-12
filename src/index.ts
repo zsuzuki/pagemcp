@@ -1,9 +1,9 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { Readability } from "@mozilla/readability";
-import * as cheerio from "cheerio";
+import type * as cheerio from "cheerio";
+let htmlModules: Promise<typeof import("cheerio")> | undefined;
+function loadCheerio() { return htmlModules ??= import("cheerio"); }
 import type { Element } from "domhandler";
-import { JSDOM } from "jsdom";
 import { z } from "zod";
 
 const DEFAULT_MAX_CHARS = 20_000;
@@ -16,9 +16,10 @@ const USER_AGENT =
 const CONTENT_BLOCK_SELECTOR =
   "h1, h2, h3, h4, h5, h6, p, li, blockquote, pre, table";
 
-const HTML_CONTENT_TYPE_PATTERN = /text\/html|application\/xhtml\+xml/i;
-const JSON_CONTENT_TYPE_PATTERN = /application\/[\w.+-]*json/i;
-const TEXT_CONTENT_TYPE_PATTERN = /text\/plain|text\/(x-)?markdown/i;
+const HTML_CONTENT_TYPE_PATTERN = /^(?:text\/html|application\/xhtml\+xml)(?:\s*;|\s*$)/i;
+const JSON_CONTENT_TYPE_PATTERN = /^application\/(?:json|[\w.+-]+\+json)(?:\s*;|\s*$)/i;
+const TEXT_CONTENT_TYPE_PATTERN = /^text\/(?:plain|(?:x-)?markdown)(?:\s*;|\s*$)/i;
+const MAX_DOWNLOAD_BYTES = 16 * 1024 * 1024;
 
 type PageLink = {
   text: string;
@@ -99,7 +100,11 @@ function truncate(value: string, maxChars: number): string {
     return value;
   }
 
-  return `${value.slice(0, maxChars)}...`;
+  if (maxChars <= 0) return "";
+  const marker = "...".slice(0, maxChars);
+  let end = maxChars - marker.length;
+  if (end > 0 && /[\uD800-\uDBFF]/.test(value[end - 1]) && /[\uDC00-\uDFFF]/.test(value[end])) end--;
+  return value.slice(0, end) + marker;
 }
 
 function toAbsoluteUrl(value: string | undefined, baseUrl: string): string {
@@ -161,34 +166,24 @@ function cleanDocument($: cheerio.CheerioAPI): void {
   ).remove();
 }
 
-function extractReadableHtml(html: string, url: string): string | null {
+async function extractReadableHtml(html: string, url: string): Promise<string | null> {
   try {
+    const [{ JSDOM }, { Readability }] = await Promise.all([import("jsdom"), import("@mozilla/readability")]);
     const dom = new JSDOM(sanitizeHtml(html), { url });
-    const article = new Readability(dom.window.document).parse();
-    return article?.content?.trim() || null;
-  } catch {
-    return null;
-  }
+    try { return new Readability(dom.window.document).parse()?.content?.trim() || null; }
+    finally { dom.window.close(); }
+  } catch { return null; }
 }
 
 // Readability can drop most headings on some markup (e.g. Parsoid HTML used by
 // Wikipedia). When it loses the majority of headings, prefer the raw HTML so
 // that DOM-based extraction keeps the section structure.
-function chooseExtractedHtml(html: string, url: string): string {
-  const readableHtml = extractReadableHtml(html, url);
-  if (!readableHtml) {
-    return html;
-  }
-
-  const headingSelector = "h1, h2, h3";
-  const readableHeadings = cheerio.load(readableHtml)(headingSelector).length;
-  const originalHeadings = cheerio.load(html)(headingSelector).length;
-
-  if (readableHeadings >= 6 || readableHeadings * 2 >= originalHeadings) {
-    return readableHtml;
-  }
-
-  return html;
+async function chooseExtractedDocument(html: string, url: string, original: cheerio.CheerioAPI, originalHeadings: number): Promise<cheerio.CheerioAPI> {
+  const readable = await extractReadableHtml(html, url);
+  if (!readable) return original;
+  const $ = (await loadCheerio()).load(readable);
+  const count = $("h1, h2, h3").length;
+  return count >= 6 || count * 2 >= originalHeadings ? $ : original;
 }
 
 function scoreCandidate($: cheerio.CheerioAPI, element: Element): number {
@@ -318,7 +313,8 @@ function renderTableToMarkdown(
 function extractContentBlocks(
   $: cheerio.CheerioAPI,
   root: cheerio.Cheerio<Element>,
-  baseUrl: string
+  baseUrl: string,
+  format: "markdown" | "text"
 ): ContentBlock[] {
   return root
     .find(CONTENT_BLOCK_SELECTOR)
@@ -326,14 +322,10 @@ function extractContentBlocks(
     .filter((element) => isBlockElement($, element))
     .map((element) => {
       const tag = element.tagName.toLowerCase();
-      const matrix =
-        tag === "table" ? tableCellMatrix($, $(element)) : null;
-      const plainText = matrix
-        ? renderTableToPlainText(matrix)
-        : normalizeWhitespace($(element).text());
-      const markdown = renderNodeToMarkdown($, element, baseUrl);
-
-      if (!plainText || !markdown) {
+      const matrix = format === "text" && tag === "table" ? tableCellMatrix($, $(element)) : null;
+      const plainText = format === "text" ? (matrix ? renderTableToPlainText(matrix) : tag === "pre" ? $(element).text().trim() : normalizeWhitespace($(element).text())) : "";
+      const markdown = format === "markdown" ? renderNodeToMarkdown($, element, baseUrl) : "";
+      if (!plainText && !markdown) {
         return null;
       }
 
@@ -388,10 +380,9 @@ function buildSectionAwareExcerpt(
   for (let index = 0; index < sections.length && remaining > 0; index += 1) {
     const separatorLength = result.length > 0 ? 2 : 0;
     const sectionsLeft = sections.length - index;
-    const budget = Math.max(
-      Math.floor((remaining - separatorLength) / sectionsLeft),
-      80
-    );
+    const available = remaining - separatorLength;
+    if (available <= 0) break;
+    const budget = Math.min(available, Math.max(Math.floor(available / sectionsLeft), 80));
 
     const piece = truncate(sections[index], budget);
     const consumed = piece.length + separatorLength;
@@ -529,17 +520,18 @@ function buildBody(
   fallbackText: string,
   format: "markdown" | "text",
   maxChars: number
-): string {
+): { body: string; totalTextLength: number } {
   const sections = splitIntoSections(
     contentBlocks,
     format === "markdown" ? "markdown" : "plainText"
   );
 
   if (sections.length > 0) {
-    return buildSectionAwareExcerpt(sections, maxChars);
+    return { body: buildSectionAwareExcerpt(sections, maxChars), totalTextLength: sections.reduce((n, section) => n + section.length, 0) + (sections.length - 1) * 2 };
   }
 
-  return truncate(normalizeWhitespace(fallbackText), maxChars);
+  const full = normalizeWhitespace(fallbackText);
+  return { body: truncate(full, maxChars), totalTextLength: full.length };
 }
 
 function extractLinks(
@@ -598,14 +590,14 @@ function extractImages(
     .slice(0, maxImages);
 }
 
-function extractMetadata(params: {
+async function extractMetadata(params: {
   sourceUrl: string;
   finalUrl: string;
   status: number;
   contentType: string | null;
   html: string;
-}): PageMetadata {
-  const $ = cheerio.load(params.html);
+}, document?: cheerio.CheerioAPI): Promise<PageMetadata> {
+  const $ = document ?? (await loadCheerio()).load(params.html);
   cleanDocument($);
 
   const title = normalizeWhitespace($("title").first().text());
@@ -631,7 +623,7 @@ function extractMetadata(params: {
   };
 }
 
-function analyzeHtml(params: {
+async function analyzeHtml(params: {
   sourceUrl: string;
   finalUrl: string;
   status: number;
@@ -641,19 +633,18 @@ function analyzeHtml(params: {
   maxLinks: number;
   maxImages: number;
   format: "markdown" | "text";
-}): PageAnalysis {
-  const metadata = extractMetadata(params);
-  const extractedHtml = chooseExtractedHtml(params.html, params.finalUrl);
-  const $ = cheerio.load(extractedHtml);
+ } ): Promise<PageAnalysis> {
+  const original = (await loadCheerio()).load(params.html);
+  const originalHeadings = original("h1, h2, h3").length;
+  const metadata = await extractMetadata(params, original);
+  const $ = await chooseExtractedDocument(params.html, params.finalUrl, original, originalHeadings);
   cleanDocument($);
 
   const contentRoot = selectContentRoot($);
-  const contentBlocks = extractContentBlocks($, contentRoot, params.finalUrl);
+  const contentBlocks = extractContentBlocks($, contentRoot, params.finalUrl, params.format);
   const fallbackText =
-    contentBlocks.length > 0
-      ? splitIntoSections(contentBlocks, "plainText").join("\n\n")
-      : extractTextBlocks($, contentRoot).join("\n\n");
-  const body = buildBody(
+    contentBlocks.length > 0 ? "" : extractTextBlocks($, contentRoot).join("\n\n");
+  const { body, totalTextLength } = buildBody(
     contentBlocks,
     fallbackText,
     params.format,
@@ -665,8 +656,8 @@ function analyzeHtml(params: {
   const analysis: PageAnalysis = {
     ...metadata,
     textLength: body.length,
-    totalTextLength: fallbackText.length,
-    truncated: fallbackText.length > params.maxChars,
+    totalTextLength,
+    truncated: totalTextLength > params.maxChars,
     links,
     images
   };
@@ -704,7 +695,7 @@ function analyzeText(params: {
   maxChars: number;
   includeBody: boolean;
 }): TextAnalysis {
-  const isMarkdown = isMarkdownResource(params.contentType, params.sourceUrl);
+  const isMarkdown = isMarkdownResource(params.contentType, params.finalUrl);
 
   const headings = isMarkdown
     ? (params.body.match(/^#{1,6}\s+.+$/gm) ?? [])
@@ -718,7 +709,8 @@ function analyzeText(params: {
     (params.body.match(/^\s*\S.*$/m) ?? [""])[0].replace(/^\s+/, "");
   const title = normalizeWhitespace(firstHeading || firstLine).slice(0, 200);
 
-  const truncated = params.body.length > params.maxChars;
+  const body = params.includeBody ? truncate(params.body, params.maxChars) : "";
+  const truncated = params.includeBody && params.body.length > params.maxChars;
   const analysis: TextAnalysis = {
     url: params.sourceUrl,
     finalUrl: params.finalUrl,
@@ -726,18 +718,12 @@ function analyzeText(params: {
     contentType: params.contentType,
     title,
     headings,
-    textLength: params.includeBody
-      ? Math.min(params.body.length, params.maxChars)
-      : 0,
+    textLength: body.length,
     totalTextLength: params.body.length,
     truncated
   };
 
   if (params.includeBody) {
-    const body = truncated
-      ? `${params.body.slice(0, params.maxChars)}...`
-      : params.body;
-
     if (isMarkdown) {
       analysis.markdown = body;
     } else {
@@ -746,6 +732,28 @@ function analyzeText(params: {
   }
 
   return analysis;
+}
+
+function formatJsonLossless(body: string): string {
+  const tokens = body.match(/"(?:\\[\s\S]|[^"\\])*"|[^\s{}\[\],:"]+|[{}\[\],:]/g) ?? [];
+  if (tokens.length > 100_000) return body;
+  const out: string[] = [];
+  let depth = 0;
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i], prev = tokens[i-1], next = tokens[i+1];
+    if (t === "{" || t === "[") {
+      out.push(t); depth++;
+      if (depth > 64) return body;
+      if (next !== (t === "{" ? "}" : "]")) out.push("\n", "  ".repeat(depth));
+    } else if (t === "}" || t === "]") {
+      depth--;
+      if (prev !== (t === "}" ? "{" : "[")) out.push("\n", "  ".repeat(depth));
+      out.push(t);
+    } else if (t === ",") out.push(",\n", "  ".repeat(depth));
+    else if (t === ":") out.push(": ");
+    else out.push(t);
+  }
+  return out.join("");
 }
 
 function describeJson(body: string): {
@@ -758,7 +766,7 @@ function describeJson(body: string): {
 
     if (Array.isArray(parsed)) {
       return {
-        formatted: JSON.stringify(parsed, null, 2),
+        formatted: formatJsonLossless(body),
         jsonRootType: "array",
         jsonKeys: [`length: ${parsed.length}`]
       };
@@ -766,14 +774,14 @@ function describeJson(body: string): {
 
     if (parsed !== null && typeof parsed === "object") {
       return {
-        formatted: JSON.stringify(parsed, null, 2),
+        formatted: formatJsonLossless(body),
         jsonRootType: "object",
         jsonKeys: Object.keys(parsed)
       };
     }
 
     return {
-      formatted: JSON.stringify(parsed),
+      formatted: formatJsonLossless(body),
       jsonRootType: parsed === null ? "null" : typeof parsed,
       jsonKeys: []
     };
@@ -796,7 +804,8 @@ function analyzeJson(params: {
   includeJson: boolean;
 }): JsonAnalysis {
   const { formatted, jsonRootType, jsonKeys } = describeJson(params.body);
-  const truncated = formatted.length > params.maxChars;
+  const body = params.includeJson ? truncate(formatted, params.maxChars) : "";
+  const truncated = params.includeJson && formatted.length > params.maxChars;
   const analysis: JsonAnalysis = {
     url: params.sourceUrl,
     finalUrl: params.finalUrl,
@@ -804,18 +813,37 @@ function analyzeJson(params: {
     contentType: params.contentType,
     jsonRootType,
     jsonKeys,
-    textLength: params.includeJson
-      ? Math.min(formatted.length, params.maxChars)
-      : 0,
+    textLength: body.length,
     totalTextLength: formatted.length,
     truncated
   };
 
   if (params.includeJson) {
-    analysis.json = truncated ? truncate(formatted, params.maxChars) : formatted;
+    analysis.json = body;
   }
 
   return analysis;
+}
+
+async function readBody(response: Response, contentType: string | null): Promise<string> {
+  const reader = response.body?.getReader();
+  if (!reader) return "";
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > MAX_DOWNLOAD_BYTES) throw new Error("Response exceeds 16 MiB download limit");
+      chunks.push(value);
+    }
+  } catch (error) {
+    await reader.cancel().catch(() => {});
+    throw error;
+  } finally { reader.releaseLock(); }
+  const charset = /;\s*charset\s*=\s*["']?([^;\s"']+)/i.exec(contentType ?? "")?.[1];
+  return new TextDecoder(charset ?? "utf-8").decode(Buffer.concat(chunks, size));
 }
 
 async function fetchResource(params: {
@@ -848,11 +876,12 @@ async function fetchResource(params: {
       !JSON_CONTENT_TYPE_PATTERN.test(contentType) &&
       !TEXT_CONTENT_TYPE_PATTERN.test(contentType)
     ) {
+      await response.body?.cancel();
       throw new Error(`Unsupported content type: ${contentType}`);
     }
 
     return {
-      body: await response.text(),
+      body: await readBody(response, contentType),
       finalUrl: response.url,
       status: response.status,
       contentType
@@ -988,7 +1017,7 @@ server.registerTool(
         };
       }
 
-      const analysis = analyzeHtml({
+      const analysis = await analyzeHtml({
         sourceUrl: url,
         finalUrl: response.finalUrl,
         status: response.status,
@@ -1060,7 +1089,7 @@ server.registerTool(
               maxChars: DEFAULT_MAX_CHARS,
               includeBody: false
             })
-          : extractMetadata({
+          : await extractMetadata({
             sourceUrl: url,
             finalUrl: response.finalUrl,
             status: response.status,
